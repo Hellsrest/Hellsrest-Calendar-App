@@ -1090,7 +1090,11 @@ function setCalMode(bs){
   fillYearSel();
   const ym = ymOf(state.sel); state.y = ym.y; state.m = ym.m;
   render();
+  tellWidgetCal();
 }
+// the Android home-screen widget shows the same main calendar
+function tellWidgetCal(){ try{ window.PatroNative && window.PatroNative.setCal && window.PatroNative.setCal(BSMODE); }catch(e){} }
+tellWidgetCal();
 window.setCalMode = setCalMode;
 window.isBS = ()=>BSMODE;
 window.shortDay = shortDay;

@@ -208,10 +208,23 @@
   function syncPhone(){
     if (!native) return;
     if (user && !loaded) return;           // don't wipe the phone's alarms before the tasks are known
+    sendWidget();
     const json = JSON.stringify(user ? buildSchedule() : []);
     if (json === lastSchedule) return;
     lastSchedule = json;
     try { native.setSchedule(json); } catch(e){}
+  }
+  // home-screen widget (Android): today's tasks come from the rows, plus the next public holidays
+  let lastWidget = null;
+  function sendWidget(){
+    if (!native || !native.setWidgetData) return;
+    const today = todayKey();
+    const holidays = Object.keys(byDate).filter(k => k >= today && byDate[k].some(h => h.t === "public")).sort().slice(0, 40)
+      .map(k => ({ d: k, n: byDate[k].find(h => h.t === "public").n.split(" · ")[0] }));
+    const json = JSON.stringify({ tasks: user ? tasks : [], holidays });
+    if (json === lastWidget) return;
+    lastWidget = json;
+    try { native.setWidgetData(json); } catch(e){}
   }
   function syncPhoneSettings(){
     if (!native) return;
