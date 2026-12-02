@@ -376,7 +376,8 @@
   function decorateMonth(){
     document.querySelectorAll("#grid .cell[data-k]").forEach(c => {
       c.querySelector(".tmark")?.remove();
-      const list = dayList(c.dataset.k).filter(o => !o.cont); if (!list.length) return;
+      // repeating tasks would put a dot on nearly every day: only one-off tasks are marked
+      const list = dayList(c.dataset.k).filter(o => !o.cont && !isRep(o.t)); if (!list.length) return;
       const open = list.filter(o => !o.done).length;
       const el = document.createElement("div");
       el.className = "tmark" + (open ? "" : " alldone");
