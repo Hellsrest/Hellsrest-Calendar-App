@@ -231,15 +231,82 @@
     try { native.setSettings(JSON.stringify({ snooze_enabled: !!settings.snooze_enabled, snooze_minutes: settings.snooze_minutes || 5 })); } catch(e){}
   }
 
+  // ---------- offline changes ----------
+  // Every add / edit / tick / delete is applied here at once and queued in the outbox (kept in
+  // localStorage), then sent to Supabase. Without internet the outbox waits and is sent when the
+  // connection is back. One entry per task: later changes merge into the waiting one.
+  //   { op: "insert" | "update" | "delete", id, row }
+  let outbox = [];
+  const outboxKey = () => `patro-outbox-${user?.id}`;
+  function loadOutbox(){ try { outbox = JSON.parse(localStorage.getItem(outboxKey())) || []; } catch(e){ outbox = []; } tellPending(); }
+  function saveOutbox(){ try { localStorage.setItem(outboxKey(), JSON.stringify(outbox)); } catch(e){} tellPending(); }
+  // the Android app's background sync waits while changes are still on the phone only
+  function tellPending(){ try { native && native.setPending && native.setPending(outbox.length); } catch(e){} }
+  function enqueue(op){
+    const i = outbox.findIndex(o => o.id === op.id);
+    if (i < 0) outbox.push(op);
+    else if (op.op === "delete") {
+      if (outbox[i].op === "insert" && outbox[i] !== inFlight) outbox.splice(i, 1);   // never reached the server: just forget it
+      else outbox.splice(i, 1, op);
+    } else outbox[i] = { ...outbox[i], row: { ...outbox[i].row, ...op.row } };   // keeps "insert" for a new task
+    saveOutbox();
+  }
+  const isNetErr = e => !navigator.onLine || /fetch|network|load failed|timed? ?out|offline/i.test(String(e?.message || e || ""));
+  const newId = () => crypto.randomUUID ? crypto.randomUUID()
+    : "10000000-1000-4000-8000-100000000000".replace(/[018]/g, c => (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16));
+
+  // send the outbox. Returns { offline, error, sent }.
+  let flushing = null, inFlight = null;
+  function flush(){
+    if (flushing) return flushing;
+    flushing = (async () => {
+      const out = { offline: false, error: null, sent: 0 };
+      while (outbox.length && sb && user) {
+        const o = outbox[0];
+        inFlight = o;
+        let res;
+        try {
+          if (o.op === "insert") res = await sb.from("tasks").upsert({ ...o.row, id: o.id }).select().single();
+          else if (o.op === "update") res = await sb.from("tasks").update(o.row).eq("id", o.id).select().maybeSingle();
+          else res = await sb.from("tasks").delete().eq("id", o.id);
+        } catch(e) { res = { error: e }; }
+        inFlight = null;
+        if (res.error && isNetErr(res.error)) { out.offline = true; break; }
+        if (outbox[0] !== o) continue;             // changed while sending (merged): send the newer version
+        outbox.shift(); saveOutbox();
+        if (res.error) { out.error = res.error; continue; }
+        out.sent++;
+        if (res.data && !outbox.some(x => x.id === o.id)) tasks = tasks.filter(x => x.id !== o.id).concat(res.data);
+      }
+      if (out.sent) { index(); saveCache(); }
+      return out;
+    })().finally(() => { flushing = null; });
+    return flushing;
+  }
+  const waiting = () => outbox.length ? " · syncs when you're online" : "";
+
   async function fetchAll(){
     if (!sb || !user) return;
+    const hadWaiting = outbox.length;
+    if (hadWaiting) {
+      const r = await flush();
+      if (r.sent && !outbox.length) toast(`Synced ${r.sent} offline change${r.sent > 1 ? "s" : ""}`);
+      if (r.error) toast("A change couldn't be saved: " + dbHint(r.error.message));
+    }
     const all = []; const page = 1000;
     for (let from = 0; ; from += page) {
       const { data, error } = await sb.from("tasks").select("*").order("date").range(from, from + page - 1);
-      if (error) { if (navigator.onLine) toast("Couldn't load tasks: " + error.message); return; }
+      if (error) { if (!isNetErr(error)) toast("Couldn't load tasks: " + error.message); return; }
       all.push(...data); if (data.length < page) break;
     }
-    tasks = all; loaded = true; index(); saveCache(); refresh();
+    // changes still waiting to be sent stay on top of what the server has
+    let merged = all;
+    for (const o of outbox) {
+      if (o.op === "delete") { merged = merged.filter(x => x.id !== o.id); continue; }
+      const cur = merged.find(x => x.id === o.id) || tasks.find(x => x.id === o.id) || {};
+      merged = merged.filter(x => x.id !== o.id).concat({ ...cur, ...o.row, id: o.id });
+    }
+    tasks = merged; loaded = true; index(); saveCache(); refresh();
   }
   async function fetchSettings(){
     const { data } = await sb.from("user_settings").select("*").maybeSingle();
@@ -279,16 +346,21 @@
     const old = t.id ? findTask(t.id) : null;
     // reminder time changed: let it fire again
     if (!old || old.remind_at !== row.remind_at) row.notified_at = null;
-    const q = t.id ? sb.from("tasks").update(row).eq("id", t.id) : sb.from("tasks").insert(row);
-    const { data, error } = await q.select().single();
-    if (error) throw new Error(dbHint(error.message));
-    tasks = tasks.filter(x => x.id !== data.id).concat(data); index(); saveCache(); refresh();
-    return data;
+    // apply on this device first, then send (or keep it waiting when offline)
+    const id = t.id || newId();
+    const local = { ...(old || { created_at: new Date().toISOString(), user_id: user?.id }), ...row, id };
+    tasks = tasks.filter(x => x.id !== id).concat(local); index(); saveCache(); refresh();
+    enqueue({ op: old ? "update" : "insert", id, row });
+    const r = await flush();
+    if (r.error) { fetchAll(); throw new Error(dbHint(r.error.message)); }   // the server said no: put back what it has
+    refresh();
+    return findTask(id) || local;
   }
   async function deleteTask(id){
-    const { error } = await sb.from("tasks").delete().eq("id", id);
-    if (error) throw error;
     tasks = tasks.filter(x => x.id !== id); index(); saveCache(); refresh();
+    enqueue({ op: "delete", id });
+    const r = await flush();
+    if (r.error) { fetchAll(); throw new Error(r.error.message); }
   }
   // tick a task (for a repeating one: only the repeat starting on day k)
   async function toggleDone(id, k){
@@ -296,8 +368,8 @@
     let patch;
     if (isRep(t)) { const s = new Set(t.done_dates || []); s.has(k) ? s.delete(k) : s.add(k); patch = { done_dates: [...s].sort() }; }
     else patch = { done: !t.done };
-    try { await saveTask({ ...t, ...patch }); }
-    catch(e){ toast(navigator.onLine ? "Couldn't update: " + e.message : "You're offline. Change not saved."); }
+    try { await saveTask({ ...t, ...patch }); return true; }
+    catch(e){ toast("Couldn't update: " + e.message); return false; }
   }
 
   // ---------- month grid markers ----------
@@ -531,7 +603,7 @@
     if (tapTimer && tapKey === tk) { clearTimeout(tapTimer); tapTimer = null; openTaskDlg(findTask(id), k); return; }
     clearTimeout(tapTimer); tapKey = tk;
     const wasDone = el.classList.contains("done");
-    tapTimer = setTimeout(() => { tapTimer = null; toggleDone(id, k); toast(wasDone ? "Marked not done" : "Done ✓"); }, 300);
+    tapTimer = setTimeout(() => { tapTimer = null; toggleDone(id, k).then(ok => ok && toast((wasDone ? "Marked not done" : "Done ✓") + waiting())); }, 300);
   }
 
   function wire(){
@@ -691,11 +763,11 @@
     if (!isNew) {
       $("tDel").onclick = async () => {
         if ($("tDel").dataset.armed !== "1") { $("tDel").dataset.armed = "1"; $("tDel").textContent = "Tap again to delete"; return; }
-        try { await deleteTask(t.id); dlg.close(); toast(rep ? "All repeats deleted" : "Task deleted"); }
+        try { await deleteTask(t.id); dlg.close(); toast((rep ? "All repeats deleted" : "Task deleted") + waiting()); }
         catch(e){ fail(e); }
       };
       if ($("tSkip")) $("tSkip").onclick = async () => {
-        try { await saveTask({ ...t, skip_dates: [...new Set([...(t.skip_dates || []), occK])].sort() }); dlg.close(); toast(`Removed ${shortDate(occK)}`); }
+        try { await saveTask({ ...t, skip_dates: [...new Set([...(t.skip_dates || []), occK])].sort() }); dlg.close(); toast(`Removed ${shortDate(occK)}` + waiting()); }
         catch(e){ fail(e); }
       };
     }
@@ -739,7 +811,7 @@
           done: !repeats && doneChecked, ...r, repeat_until, repeat_count, done_dates: done_dates.sort(),
           skip_dates: rep && repeats ? (t.skip_dates || []) : [] });
         dlg.close();
-        toast(saved.date !== t.date ? `Saved on ${shortDate(saved.date)}` : isNew ? (repeats ? "Repeating task added" : "Task added") : "Task saved");
+        toast((saved.date !== t.date ? `Saved on ${shortDate(saved.date)}` : isNew ? (repeats ? "Repeating task added" : "Task added") : "Task saved") + waiting());
       } catch(e2) {
         fail(e2);
         $("tSave").disabled = false; $("tSave").textContent = isNew ? "Add task" : "Save changes";
@@ -875,10 +947,12 @@
       const was = user?.id;
       user = session?.user || null;
       drawAcctBtn();
-      if (user && user.id !== was) { loadCache(user.id); refresh(); setTimeout(() => { fetchSettings(); fetchAll(); }, 0); }
-      if (!user) { tasks = []; loaded = false; index(); refresh(); }
+      if (user && user.id !== was) { loadOutbox(); loadCache(user.id); refresh(); setTimeout(() => { fetchSettings(); fetchAll(); }, 0); }
+      if (!user) { tasks = []; outbox = []; tellPending(); loaded = false; index(); refresh(); }
     });
     // back in view: reload, and resend the phone schedule (background sync may have changed it meanwhile)
+    // internet back: send what was saved offline
+    addEventListener("online", () => { if (user) fetchAll(); });
     document.addEventListener("visibilitychange", () => { if (!document.hidden && user) { lastSchedule = null; fetchAll(); } });
   } else {
     drawAcctBtn();
