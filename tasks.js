@@ -451,19 +451,27 @@
     const card = e.target.closest(".up-card"); if (card) { openTaskDlg(findTask(card.dataset.id), card.dataset.k); return; }
     const act = e.target.closest("[data-act]")?.dataset.act;
     if (act === "add") openTaskDlg({ date: state.sel });
-    if (act === "day") showDay(state.sel);
+    if (act === "day") { showDay(state.sel); revealDay(); }
     if (act === "signin") openAuthDlg();
   });
 
   // ---------- day view ----------
   let dayLayer = null;
   function showDay(k){
+    if (state.view !== "month") go(k);     // the day panel is part of the month page
     if (!dayLayer) dayLayer = pushLayer(() => { dayLayer = null; hideDay(); });
     openDay = k;
     $("holPanel").hidden = true;
     const p = $("dayPanel"); p.hidden = false; p.classList.add("open");
     if (mqList.matches) document.body.classList.add("dp-lock");
     renderDay(true);
+  }
+  // computers: the panel sits beside the calendar, often below the edge of the screen; bring it into view
+  function revealDay(){
+    if (mqList.matches) return;            // phones: it already fills the screen
+    const r = $("dayPanel").getBoundingClientRect();
+    if (r.top >= 0 && r.bottom <= innerHeight) return;
+    scrollTo({ top: scrollY + r.top - 16, behavior: matchMedia("(prefers-reduced-motion:reduce)").matches ? "auto" : "smooth" });
   }
   function closeDay(){
     if (dayLayer) { const L = dayLayer; dayLayer = null; dropLayer(L); }
